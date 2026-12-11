@@ -172,10 +172,13 @@ class Database {
 
     int getVersion() throws JSONException {
         List<JSObject> rows = query("PRAGMA user_version;", null);
-        if (!rows.isEmpty() && rows.get(0).has("user_version")) {
-            return rows.get(0).getInt("user_version");
+        // PRAGMA user_version always yields a row (0 on a fresh database), so an absent value means
+        // something went wrong rather than "unversioned". Defaulting to 0 here would ask the caller
+        // to re-run its migrations.
+        if (rows.isEmpty()) {
+            throw new IllegalStateException("PRAGMA user_version returned no row");
         }
-        return 0;
+        return rows.get(0).getInt("user_version");
     }
 
     void delete(Context context) {

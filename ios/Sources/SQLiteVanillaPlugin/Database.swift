@@ -10,13 +10,17 @@ import SQLite3
 enum DatabaseError: LocalizedError {
     case openFailed(String)
     case prepareFailed(String)
+    case bindFailed(String)
     case executeFailed(String)
+    case queryFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .openFailed(let msg): return "Failed to open database: \(msg)"
         case .prepareFailed(let msg): return "Failed to prepare statement: \(msg)"
+        case .bindFailed(let msg): return "Failed to bind parameter: \(msg)"
         case .executeFailed(let msg): return "Execute failed: \(msg)"
+        case .queryFailed(let msg): return "Query failed: \(msg)"
         }
     }
 }
@@ -133,10 +137,24 @@ class Database {
         var rows: [[String: Any]] = []
         let columnCount = sqlite3_column_count(stmt)
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        // sqlite3_step returns SQLITE_ROW, SQLITE_DONE or an error code. Only SQLITE_DONE means
+        // end of rows: treating anything that isn't SQLITE_ROW as the end would report a failed
+        // read as an empty (or silently truncated) result set.
+        while true {
+            let stepResult = sqlite3_step(stmt)
+            if stepResult == SQLITE_DONE {
+                break
+            }
+            guard stepResult == SQLITE_ROW else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                throw DatabaseError.queryFailed(msg)
+            }
             var row: [String: Any] = [:]
             for i in 0..<columnCount {
-                let name = String(cString: sqlite3_column_name(stmt, i))
+                guard let namePtr = sqlite3_column_name(stmt, i) else {
+                    throw DatabaseError.queryFailed("out of memory reading column name at index \(i)")
+                }
+                let name = String(cString: namePtr)
                 let type = sqlite3_column_type(stmt, i)
                 switch type {
                 case SQLITE_INTEGER:
@@ -144,13 +162,24 @@ class Database {
                 case SQLITE_FLOAT:
                     row[name] = sqlite3_column_double(stmt, i)
                 case SQLITE_TEXT:
-                    row[name] = String(cString: sqlite3_column_text(stmt, i))
+                    if let text = sqlite3_column_text(stmt, i) {
+                        row[name] = String(cString: text)
+                    } else if sqlite3_column_bytes(stmt, i) == 0 {
+                        row[name] = ""
+                    } else {
+                        // A null pointer with bytes to read means the value could not be
+                        // materialised, i.e. out of memory.
+                        throw DatabaseError.queryFailed("out of memory reading column '\(name)'")
+                    }
                 case SQLITE_BLOB:
                     if let bytes = sqlite3_column_blob(stmt, i) {
                         let length = sqlite3_column_bytes(stmt, i)
                         row[name] = [UInt8](Data(bytes: bytes, count: Int(length)))
+                    } else if sqlite3_column_bytes(stmt, i) == 0 {
+                        // A zero-length blob is also reported as a null pointer.
+                        row[name] = [UInt8]()
                     } else {
-                        row[name] = NSNull()
+                        throw DatabaseError.queryFailed("out of memory reading column '\(name)'")
                     }
                 case SQLITE_NULL:
                     row[name] = NSNull()
@@ -191,10 +220,13 @@ class Database {
 
     func getVersion() throws -> Int {
         let rows = try query(statement: "PRAGMA user_version;", values: nil)
-        if let row = rows.first, let version = row["user_version"] as? Int64 {
-            return Int(version)
+        // PRAGMA user_version always yields a row (0 on a fresh database), so an absent value means
+        // something went wrong rather than "unversioned". Defaulting to 0 here would ask the caller
+        // to re-run its migrations.
+        guard let version = rows.first?["user_version"] as? Int64 else {
+            throw DatabaseError.queryFailed("PRAGMA user_version returned no value")
         }
-        return 0
+        return Int(version)
     }
 
     // MARK: - Delete
@@ -220,29 +252,37 @@ class Database {
         guard let values = values else { return }
         for (index, value) in values.enumerated() {
             let idx = Int32(index + 1)
+            let result: Int32
             switch value {
             case nil:
-                sqlite3_bind_null(stmt, idx)
+                result = sqlite3_bind_null(stmt, idx)
             case let intVal as Int64:
-                sqlite3_bind_int64(stmt, idx, intVal)
+                result = sqlite3_bind_int64(stmt, idx, intVal)
             case let intVal as Int:
-                sqlite3_bind_int64(stmt, idx, Int64(intVal))
+                result = sqlite3_bind_int64(stmt, idx, Int64(intVal))
             case let doubleVal as Double:
-                sqlite3_bind_double(stmt, idx, doubleVal)
+                result = sqlite3_bind_double(stmt, idx, doubleVal)
             case let stringVal as String:
-                sqlite3_bind_text(stmt, idx, (stringVal as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                result = sqlite3_bind_text(stmt, idx, (stringVal as NSString).utf8String, -1, SQLITE_TRANSIENT)
             case let boolVal as Bool:
-                sqlite3_bind_int64(stmt, idx, boolVal ? 1 : 0)
+                result = sqlite3_bind_int64(stmt, idx, boolVal ? 1 : 0)
             case is NSNull:
-                sqlite3_bind_null(stmt, idx)
+                result = sqlite3_bind_null(stmt, idx)
             default:
                 // Attempt string conversion as fallback.
                 if let value = value {
                     let str = "\(value)"
-                    sqlite3_bind_text(stmt, idx, (str as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                    result = sqlite3_bind_text(stmt, idx, (str as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 } else {
-                    sqlite3_bind_null(stmt, idx)
+                    result = sqlite3_bind_null(stmt, idx)
                 }
+            }
+            // An unchecked bind leaves the parameter as NULL, so the statement runs against values
+            // the caller never asked for. SQLITE_RANGE (more values than placeholders) and
+            // SQLITE_TOOBIG (an oversized string or blob) are the ones to expect.
+            guard result == SQLITE_OK else {
+                let msg = String(cString: sqlite3_errstr(result))
+                throw DatabaseError.bindFailed("parameter \(idx): \(msg)")
             }
         }
     }
