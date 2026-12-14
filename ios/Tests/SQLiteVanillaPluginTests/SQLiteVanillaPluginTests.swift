@@ -7,11 +7,11 @@ import XCTest
 @testable import SQLiteVanillaPlugin
 
 class DatabaseTests: XCTestCase {
-    private var name = ""
+    private var dbName = ""
     private var databases: [Database] = []
 
     override func setUpWithError() throws {
-        name = "test-\(UUID().uuidString)"
+        dbName = "test-\(UUID().uuidString)"
     }
 
     override func tearDownWithError() throws {
@@ -22,7 +22,7 @@ class DatabaseTests: XCTestCase {
     }
 
     private func openDatabase() throws -> Database {
-        let db = try Database(name: name)
+        let db = try Database(name: dbName)
         databases.append(db)
         return db
     }
