@@ -48,6 +48,10 @@ class Database {
         self.db = dbPointer
 
         // Standard pragmas for mobile use.
+        // Without a busy timeout, a lock held by another connection to the same
+        // file (e.g. a second plugin instance) fails immediately with
+        // SQLITE_BUSY. Set first as switching to WAL itself needs a lock.
+        try executeRaw("PRAGMA busy_timeout = 5000;")
         try executeRaw("PRAGMA foreign_keys = ON;")
         try executeRaw("PRAGMA journal_mode = WAL;")
     }
@@ -133,7 +137,15 @@ class Database {
         var rows: [[String: Any]] = []
         let columnCount = sqlite3_column_count(stmt)
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let stepResult = sqlite3_step(stmt)
+            if stepResult == SQLITE_DONE {
+                break
+            }
+            guard stepResult == SQLITE_ROW else {
+                let msg = String(cString: sqlite3_errmsg(db))
+                throw DatabaseError.executeFailed(msg)
+            }
             var row: [String: Any] = [:]
             for i in 0..<columnCount {
                 let name = String(cString: sqlite3_column_name(stmt, i))
