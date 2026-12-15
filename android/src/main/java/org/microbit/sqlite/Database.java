@@ -42,6 +42,10 @@ class Database {
         this.connection = driver.open(this.path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX);
 
         // Standard pragmas for mobile use.
+        // Without a busy timeout, a lock held by another connection to the same
+        // file (e.g. a second plugin instance) fails immediately with
+        // SQLITE_BUSY. Set first as switching to WAL itself needs a lock.
+        execute("PRAGMA busy_timeout = 5000;");
         execute("PRAGMA foreign_keys = ON;");
         execute("PRAGMA journal_mode = WAL;");
     }
